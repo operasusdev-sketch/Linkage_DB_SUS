@@ -29,371 +29,302 @@ O pipeline foi desenhado para rodar sem servidor externo (tudo em DuckDB, local)
 
 > **Este projeto lida com dados pessoais sensíveis de saúde (nome, filiação, data de nascimento) sujeitos à LGPD.** 
 
+
 ## Sumário
 
-- [Como funciona](#como-funciona)
+- [Visão geral do fluxo](#visão-geral-do-fluxo)
 - [Requisitos e instalação](#requisitos-e-instalação)
-- [Estrutura de pastas](#estrutura-de-pastas)
-- [Formatos de arquivo suportados](#formatos-de-arquivo-suportados)
 - [Como usar](#como-usar)
 - [Configuração (`UserConfig`)](#configuração-userconfig)
-- [Detecção automática de colunas](#detecção-automática-de-colunas)
-- [Modos especiais](#modos-especiais)
-- [Sistema de refinamento por regras](#sistema-de-refinamento-por-regras)
-- [Clusterização e IDs globais](#clusterização-e-ids-globais)
+- [Bases com tratamento especial](#bases-com-tratamento-especial)
 - [Arquivos de saída](#arquivos-de-saída)
-- [Retomada e auditoria manual](#retomada-e-auditoria-manual)
-- [Performance e memória](#performance-e-memória)
-- [Logs](#logs)
+- [Retomada, cache e auditoria manual](#retomada-cache-e-auditoria-manual)
+- [Log e monitoramento](#log-e-monitoramento)
+- [Proteção de dados (LGPD)](#proteção-de-dados-lgpd)
 
 ---
 
-## Como funciona
+## Visão geral do fluxo
 
-O script roda como um script único, não é um pacote importável, e não tem argumentos de linha de comando; toda a configuração é feita editando a dataclass `UserConfig` no topo do arquivo. A execução completa passa por seis grandes etapas:
-
-```mermaid
-flowchart TD
-    A["Arquivos brutos<br/>CSV · TXT · Parquet · DBF · DBC · XLS · XLSX"] --> B
-
-    subgraph B["Parte 1 — Leitura e ingestao"]
-        direction TB
-        B1["Detecta formato, encoding e delimitador"]
-        B2["Carrega cada base em uma tabela DuckDB"]
-        B3["Atribui unique_id sequencial"]
-        B4["Salva copia completa em COMPLETE_WITH_ID"]
-        B1 --> B2 --> B3 --> B4
-    end
-
-    B --> C
-
-    subgraph C["Parte 2 — Padronizacao"]
-        direction TB
-        C1["Normaliza nomes (sem acento, minusculo)"]
-        C2["Converte datas para DDMMYYYY"]
-        C3["Infere sexo por frequencia do primeiro nome"]
-        C1 --> C2 --> C3
-    end
-
-    C --> D["Parte 3 — Splink por bloco de ano<br/>Passada 1: registros com data de nascimento"]
-    C --> E["Parte 3 — Splink por bloco de ano<br/>Passada 2: registros so com idade (triplicados)"]
-
-    D --> F
-    E --> F
-
-    subgraph F["Parte 4 — Refinamento por regras"]
-        direction LR
-        F1{"F1: Nome x Data x Pais"} --> F2{"F2: Primeiro nome"} --> F3{"F3: Sobrenomes"}
-    end
-
-    F --> G["Consolidacao<br/>Union-Find + id_global + desambiguacao SIM"]
-    G --> H["Bases finais<br/>final_matches / final_todos"]
+```
+ data_folder (CSV, TXT, DBF, DBC, Parquet, Excel)
+            │
+            ▼
+ PART 1 ─ Leitura e unique_id ───────► complete_files_folder/<base>.parquet
+            │
+            ▼
+ PART 2 ─ Padronização ──────────────► base_padronizada_pre_dedup.parquet (cache)
+            │
+            ▼
+ PART 3 ─ Deduplicação por grupos de ano de nascimento
+            ├─ Passada 1: registros com data de nascimento
+            ├─ Passada 2: registros só com idade
+            └─ Passada do CadÚnico (só com CADUNIC_BASE_FINAL = True)
+                  │  Splink (predict) → filtros F1 → F2 → F3
+                  ▼
+         Union-Find + ligação por CPF → desambiguação (SIM, óbito, CPF)
+            │
+            ▼
+ Bases finais ───────────────────────► final_matches*.parquet / final_todos*.parquet
+            │
+            ▼
+ Relatório ──────────────────────────► resumo_geral_pareamento.csv / .html
 ```
 
-Em resumo:
+### Part 1 — Leitura dos arquivos
 
-1. **Leitura e ingestão** (`part1_read_files`) — varre a pasta de dados, identifica o formato de cada arquivo, detecta automaticamente encoding e delimitador, carrega cada base numa tabela DuckDB, detecta as colunas relevantes (nome, nome da mãe, nome do pai, data de nascimento, sexo, código do município, idade) e atribui um `unique_id` sequencial a cada registro, preservando uma cópia completa em Parquet (`COMPLETE_WITH_ID/`).
-2. **Padronização** (`part2_standardize_data`) — constrói a tabela unificada `master_dedup`: nomes normalizados (sem acentos, minúsculos, sem caracteres especiais), datas convertidas para `DDMMYYYY`, sexo padronizado por **inferência de frequência** do primeiro nome, e extração do primeiro nome de cada campo. Nomes inválidos (placeholders como "sem informação", "ignorado") viram `NULL` em vez de descartar o registro.
-3. **Deduplicação com Splink** (`part3_deduplicate`) — roda o pareamento probabilístico **bloco a bloco por ano de nascimento** (agrupando anos conforme a memória disponível), com blocking por ano/sexo/(opcionalmente) município. Uma segunda passada ("Passada 2") trata registros sem data de nascimento (só idade + data de notificação), triplicando-os em três candidatos de ano para tolerar a imprecisão da idade declarada.
-4. **Refinamento por regras** (`apply_refinement_block`) — um funil sequencial de filtros (ver diagrama abaixo) que substitui/reforça a decisão bruta do Splink para os pares de fronteira, com regras calibradas manualmente sobre dados reais.
-5. **Consolidação** (`consolidate_results`) — aplica **Union-Find** sobre todos os pares aprovados para formar clusters transitivos, atribui `id_global` único por cluster, resolve o caso de clusters com 2+ registros do SIM, e dá `id_global` próprio a quem não pareou.
-6. **Bases finais** (`criar_bases_finais`) — junta os resultados com os dados originais completos (preservados na Parte 1), gerando os arquivos finais em chunks quando necessário.
+Cada arquivo da pasta de entrada (só o nível de cima; subpastas são ignoradas) vira um Parquet com todas as colunas como **texto UTF-8** e uma coluna `unique_id` no formato `<base>_<n>`. Um arquivo que falha é registrado no log e não interrompe os demais.
 
-### O funil de refinamento (F1 → F2 → F3)
+- **Formatos:** `.csv`, `.txt`, `.dbf`, `.dbc`, `.parquet`, `.xlsx`, `.xls`. Cada aba de Excel vira uma base `<arquivo>_<aba>`. Arquivos com o mesmo nome e extensões diferentes recebem a extensão no nome da base.
+- **Encoding:** o que já é UTF-8 fica como está; o restante é decodificado com `cp1252`, `cp850` ou `cp860`, escolhido pelo texto mais plausível em português numa amostra espalhada pelo arquivo (ou forçado em `encoding_forcado`). A dupla codificação (`GonÃ§alves`) é corrigida só onde o padrão aparece.
+- **CSV/TXT:** delimitador detectado automaticamente (`;` `,` tab `|`). Linhas com aspas soltas, quebradas ou com delimitador sobrando no fim são recuperadas apenas se conferirem com o perfil das colunas; as demais são separadas.
+- Antes de gravar, o script confere se há espaço em disco suficiente.
 
-```mermaid
-flowchart LR
-    P["Pares candidatos<br/>(gerados pelo Splink)"] --> F1{"F1<br/>Nome x Data x Pais"}
-    F1 -- reprovado --> R1["Descartado"]
-    F1 -- aprovado --> F2{"F2<br/>Primeiro nome<br/>(limiar dinamico por tamanho)"}
-    F2 -- reprovado --> R2["Descartado"]
-    F2 -- aprovado --> F3{"F3<br/>Sobrenomes<br/>(faltantes / trocados)"}
-    F3 -- reprovado --> R3["Descartado"]
-    F3 -- aprovado --> OK["decisao_final = 1<br/>(entra no Union-Find)"]
-```
+### Part 2 — Padronização
 
-Cada par que passa por esse funil recebe um `decision_reason` textual (ex.: `"F3: sobrenome mae insuficiente"`), o que torna o arquivo `pares_auditoria.parquet` auditável linha a linha — é possível entender exatamente por que cada par foi aprovado ou rejeitado, e corrigir manualmente quando necessário (ver [Retomada e auditoria manual](#retomada-e-auditoria-manual)).
+Monta a tabela `master_dedup` com as variáveis padronizadas:
+
+- **Detecção de variáveis** pelas listas `possible_names_*` (busca sem diferenciar maiúsculas/minúsculas).
+- **Nomes** (pessoa, mãe, pai): sem acentos e caracteres não alfabéticos, em minúsculas, sem os prefixos `senhor/senhora/sr/sra`. Viram `NULL` os nomes que:
+  - estão em `termos_invalidos_exatos`;
+  - contêm uma palavra de `termos_invalidos_regex`;
+  - têm até `tamanho_minimo_nome` caracteres;
+  - são uma única letra repetida (`aaaa`).
+- **Primeiro nome** de pessoa, mãe e pai (`primeiro_nome_*_std`).
+- **Data de nascimento:** detecção do formato e conversão para `DDMMYYYY`; anos fora de 1900–ano atual são corrigidos pelos dois últimos dígitos (ex.: `0993 → 1993`, `0018 → 2018`).
+- **Sexo de blocagem (`sexo_blocking`):** o sexo majoritário do primeiro nome em todo o conjunto de dados (empate → `M`); registros sem sexo e sem maioria definida ficam com `M`.
+- **CPF:** limpeza (inclusive notação científica e `.0` no fim), validação dos dígitos verificadores e criação do `cpf_match` (`cpfm_000001`, …), o mesmo código para o mesmo CPF em todas as bases.
+- **Datas de evento:** `dtnotific_std` (da primeira coluna de `possible_names_data_notificacao` com preenchimento ≥ `minimo_preenchimento_dtnotific`, completada pelas demais) e `dtobito_std` (só nas bases SIM).
+- **Bases sem data de nascimento (modo idade):** o ano de nascimento é estimado por *ano da notificação − idade*, e cada registro é **triplicado** (−1, 0 e +1 ano; sufixos `_tm1`, `_t0`, `_tp1`, com `origem_idade = 1`). Registros sem idade ou sem data de notificação são descartados, com aviso no log.
+
+### Part 3 — Deduplicação
+
+Os anos de nascimento são agrupados de acordo com a memória disponível (estimativa de pares por ano × sexo), e cada grupo é processado separadamente.
+
+**Regra de blocagem** (um único `CustomRule` do Splink com *salting*):
+
+- ano de nascimento e/ou `sexo_blocking` e/ou município, conforme `usar_blocagem_*`;
+- similaridade de nome (Levenshtein normalizado) ≥ `threshold_nome`;
+- sem pares SIM × SIM nem CadÚnico × CadÚnico;
+- sem pares SINASC × SINASC no modo filho;
+- sem pares em que os dois lados têm CPF válido;
+- na passada 2, pelo menos um lado do par precisa ser um registro só com idade.
+
+Cópias exatas dentro do mesmo `cpf_match` ficam fora do Splink e voltam ao grupo pelo CPF na consolidação.
+
+**Passadas:**
+
+| Passada | Registros carregados | Comparações no Splink | Corte de nome nos pares |
+|---|---|---|---|
+| 1 | Com data de nascimento (`origem_idade = 0`) | nome + data de nascimento | ≥ `threshold_nome` |
+| 2 | Todos os registros dos anos que têm registros só com idade | apenas nome | ≥ 0,85 quando um lado é só idade |
+| CadÚnico | Linhas do CadÚnico; procura par quem não tem CPF válido nem par com outra base | nome + data de nascimento | ≥ `threshold_nome` |
+
+O Splink é usado com `link_type="dedupe_only"` e `linker.inference.predict()`; o script não tem etapa de treinamento do modelo (estimativa de parâmetros m/u). Cada par recebe `match_probability` e scores de 0 a 100 de nome, mãe, pai, data e primeiro nome.
+
+**Decisão do par (`decisao_final`):**
+- com `usar_decisao_refinada = True`, vale o resultado dos filtros F1 → F2 → F3;
+- senão, com `usar_splink = True`, vale `splink_decision` (`match_probability ≥ threshold_match_probability_cluster`).
+
+**Filtros de refinamento** (em SQL, dentro do DuckDB):
+
+- **F1 — Nome × Data × Pais.** Aprova o par se mãe e pai **não** estiverem na faixa [15, 50) e se valer uma das condições:
+  1. nome em [50, 85), mãe e pai ausentes ou < 15, data = 100;
+  2. nome em [50, 85), mãe ou pai ≥ 50, data ≥ 85;
+  3. nome ≥ 85 e data ≥ 85.
+- **F2 — Primeiro nome.** Rejeita o par se o primeiro nome da pessoa, da mãe ou do pai ficar abaixo de um limiar que depende do tamanho do primeiro nome e da faixa do nome completo (A: < 85; B/C: ≥ 85). Há duas exceções:
+  - o primeiro nome “grudado” com o segundo (`anapaula` × `ana`) passa no limiar;
+  - a abreviação de uma letra (`j` × `jose`) é aceita quando o nome completo ≥ `threshold_nome_abreviacao`.
+- **F3 — Sobrenomes.** Conta sobrenomes faltantes e trocados da pessoa, da mãe e do pai, com pareamento iterativo de tokens e de abreviações, e rejeita conforme as faixas e os limites `max_sobrenome_*`. Nome completo ≥ 95 (faixa C) não é rejeitado por sobrenome. O par é repescado quando o nome completo sem espaços tem similaridade ≥ `threshold_sobrenome_grudado_total`.
+- Registros só com idade passam por **F1-ID** (as mesmas condições, sem a data), **F2-ID** e **F3-ID**.
+
+Cada par guarda o motivo em `decision_reason` (ex.: `Aprovado F1`, `F2: primeiro nome pessoa abaixo do threshold`, `F3: sobrenome mae insuficiente`).
+
+**Triplicatas do modo idade:** para cada registro original, fica só o par aprovado com maior score de nome; em caso de empate, vence a variante do ano exato (*ano da notificação − idade*).
+
+### Consolidação e desambiguação
+
+1. Os pares aprovados e os registros com o mesmo `cpf_match` são unidos por **Union-Find**. O representante de cada cluster é o menor `unique_id`, e o `id_global` (`cluster_0001`, …) é estável entre execuções.
+2. No CadÚnico, uma linha sem CPF válido que pareou diretamente com uma linha de CPF válido herda o `cpf_match` dela.
+3. Um `id_global` é dividido quando contém:
+   - dois ou mais registros do **SIM**;
+   - registro notificado **depois de um óbito** do grupo (por dia, ou por ano quando não há dia; mesmo dia não conta; sem data não bloqueia);
+   - dois ou mais **CPFs diferentes**.
+
+   Grupos sem CPF são divididos por âncoras (cada óbito do SIM e os registros posteriores a todos os óbitos). Grupos com CPF são remontados por uma cadeia de força: as ligações mais fortes entram primeiro, e os registros do mesmo CPF ficam sempre juntos; conflitos internos geram `warning_cpf`.
+4. Registros que ficaram sozinhos deixam de contar como pareados, e cada um recebe um `id_global` próprio. No CadÚnico, só conta como pareada a ligação com outra base.
 
 ---
 
 ## Requisitos e instalação
 
-- Python 3.9+ (usa `from __future__ import annotations` e type hints modernos)
-- Instale as dependências com:
+- Python 3.9+
+- Espaço em disco: o DuckDB transborda para `./temp_duckdb`, e cada base é copiada para `complete_files_folder`.
 
 ```bash
+python -m venv .venv
+source .venv/bin/activate        # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
 ```
 
-<details>
-<summary><b>Ver tabela de dependências</b></summary>
-
 | Pacote | Uso |
 |---|---|
-| `duckdb` | Motor SQL principal (armazenamento, joins, transformação, spill-to-disk) |
-| `splink` | Deduplicação probabilística (API `Linker`, `SettingsCreator`, `DuckDBAPI`, `CustomRule`) |
-| `pandas` | Leitura de Excel e utilitários pontuais |
-| `polars` | Estruturas intermediárias eficientes (registro de DataFrames no DuckDB) |
-| `psutil` | Monitoramento de memória/RAM disponível |
-| `chardet` | Detecção automática de encoding de arquivos texto |
-| `dbfread` | Leitura de arquivos `.dbf` |
-| `pysus` *(opcional)* | Descompressão de arquivos `.dbc` do DATASUS |
-| `openpyxl` | Suporte a leitura de `.xlsx` via pandas |
-
-> **`.dbc`:** se `pysus` não estiver instalado, o script tenta usar o utilitário externo `blast-dbf` (deve estar no PATH). Se nenhum dos dois estiver disponível, arquivos `.dbc` falham com erro explicativo.
->
-> **Versão do Splink:** o script usa a API do Splink 4.x (`from splink import DuckDBAPI, Linker, SettingsCreator, block_on` e `from splink.blocking_rule_library import CustomRule`). Fixe a versão no `requirements.txt` compatível com essa API.
-
-</details>
-
----
-
-## Estrutura de pastas
-
-Por padrão (configurável em `UserConfig`), o script espera/gera a seguinte estrutura:
-
-```
-linkage_models/
-└── BASES/
-    ├── (arquivos originais: .csv, .txt, .parquet, .dbf, .dbc, .xls, .xlsx)
-    ├── originais_excel/          # .xls/.xlsx movidos para cá após conversão para CSV
-    ├── dedup_database.duckdb     # banco DuckDB persistente
-    ├── COMPLETE_WITH_ID/         # gerado na Parte 1: cada base + unique_id
-    └── DEDUP_RESULTS/            # gerado a partir da Parte 2: resultados e bases finais
-        ├── base_padronizada_pre_dedup.parquet
-        ├── pares_auditoria.parquet
-        ├── pares_c_match.parquet
-        ├── pares_todos.parquet
-        ├── final_matches[_NN].parquet
-        └── final_todos[_NN].parquet
-```
-
----
-
-## Formatos de arquivo suportados
-
-| Extensão | Leitura | Observações |
-|---|---|---|
-| `.csv`, `.txt` | `read_csv` do DuckDB | Encoding e delimitador detectados automaticamente (`chardet` + `csv.Sniffer`) |
-| `.parquet` | `read_parquet` do DuckDB | Leitura direta, sem detecção de encoding |
-| `.dbf` | `dbfread` | Encoding detectado testando múltiplas opções e pontuando a qualidade do texto lido; parser customizado (`SafeFieldParser`) tolera campos numéricos corrompidos comuns em DBFs do DATASUS |
-| `.dbc` | `pysus` ou `blast-dbf` | Descompacta para `.dbf` internamente e usa o mesmo leitor |
-| `.xls`, `.xlsx` | `pandas.read_excel` | Convertido para `.csv` automaticamente **antes** do pipeline principal; o Excel original é movido para `originais_excel/` |
-
----
+| `duckdb`, `splink` (v4), `pandas`, `polars`, `pyarrow`, `numpy`, `psutil` | Obrigatórios |
+| `jinja2`, `matplotlib` | Relatório HTML (`DataFrame.style` com gradiente de cor) — necessários ao final da execução |
+| `pyreaddbc` | Arquivos `.dbc` do DATASUS |
+| `openpyxl` (`.xlsx`), `xlrd` (`.xls`) ou `python-calamine` | Arquivos Excel (`calamine` é usado automaticamente se instalado) |
+| `ftfy` | Correção mais completa de dupla codificação (opcional) |
 
 ## Como usar
 
-1. Coloque os arquivos de origem na pasta configurada em `data_folder` (padrão: `./linkage_models/BASES`).
-2. Ajuste os parâmetros de `UserConfig` conforme necessário — **isto é feito editando o próprio script**, pois não há CLI/argumentos de linha de comando.
-3. Execute:
+1. Coloque todas as bases em **uma única pasta**.
+2. No script, ajuste os caminhos no início da classe `UserConfig`:
 
-```bash
-python dedup_script_refinado_v3_splink_16072026.py
-```
+   ```python
+   data_folder: str = "E:/SINAN_RN/BASES"                            # bases de entrada
+   complete_files_folder: str = "E:/SINAN_RN/BASES/COMPLETE_WITH_ID" # bases originais + unique_id
+   results_folder: str = "E:/SINAN_RN/BASES/DEDUP_RESULTS"           # resultados
+   database_file: str = "E:/SINAN_RN/BASES/dedup_database.duckdb"    # banco DuckDB de trabalho
+   ```
 
-4. Acompanhe o progresso pelo console (ou pelo arquivo de log gerado automaticamente — ver [Logs](#logs)).
-5. Ao final, os resultados estarão em `DEDUP_RESULTS/`.
+3. Revise os demais parâmetros e execute:
 
-> O script **não possui bloco `if __name__ == "__main__":`** — a execução principal roda diretamente ao nível do módulo. Ele **não deve ser importado** como módulo em outro script (isso disparia todo o pipeline); foi projetado para ser executado diretamente.
+   ```bash
+   python dedup_script_refinado_v3_splink_ultimo_08122026_tabulacao_final_com_duckdb_1.py
+   ```
 
-O pipeline é **retomável**: se for interrompido, basta rodar novamente — ele detecta o que já foi processado e continua de onde parou (ver [Retomada e auditoria manual](#retomada-e-auditoria-manual)).
+O script não recebe argumentos de linha de comando; tudo é configurado no `UserConfig`. O DuckDB usa `n_cpus − 2` threads e até 75% da RAM livre.
+
+### Convenção de nomes de arquivo
+
+O nome do arquivo define a fonte (`fonte`) dos registros:
+
+| Contém no nome | Fonte | Comportamento |
+|---|---|---|
+| `SINASC` | `SINASC` | Mapeamento fixo de variáveis (modo mãe ou filho) |
+| `CADUNICO` | `CADUNICO` | Não deduplica entre si (exceto na passada própria) |
+| `SIM` | `SIM` | Âncora de óbito; não deduplica entre si |
+| outro | nome da base | Base comum |
+
+> ⚠️ A identificação do SIM é por substring (`"SIM" in nome`): evite nomes de arquivo que contenham “SIM” por acaso.
 
 ---
 
 ## Configuração (`UserConfig`)
 
-Todos os parâmetros ajustáveis estão centralizados na dataclass `UserConfig`, no topo do script.
+### Similaridade e Splink
 
-<details>
-<summary><b>Caminhos</b></summary>
+| Parâmetro | Padrão | Uso no script |
+|---|---|---|
+| `threshold_nome` | 0.50 | Similaridade mínima de nome (blocagem, comparação do Splink e corte dos pares) |
+| `threshold_data_nascimento` | 0.85 | Nível de comparação da data de nascimento no Splink |
+| `threshold_match_probability_predict` | 0.6 | Probabilidade mínima no `predict` (passadas 1 e CadÚnico) |
+| `threshold_match_probability_cluster` | 0.02 | Corte de `splink_decision` (passadas 1 e CadÚnico) |
+| `threshold_match_probability_predict_idade` | 0.01 | Probabilidade mínima no `predict` (passada 2) |
+| `threshold_match_probability_cluster_idade` | 0.07 | Corte de `splink_decision` (passada 2) |
+| `salting_partitions` | 16 | *Salting* da regra de blocagem |
+| `usar_splink` | True | Usa `splink_decision` como decisão quando o refinamento está desligado |
+| `usar_decisao_refinada` | True | Aplica os filtros F1 → F2 → F3 |
 
-```python
-data_folder: str = "./linkage_models/BASES"
-complete_files_folder: str = "./linkage_models/BASES/COMPLETE_WITH_ID"
-results_folder: str = "./linkage_models/BASES/DEDUP_RESULTS"
-database_file: str = "./linkage_models/BASES/dedup_database.duckdb"
-```
-</details>
+### Blocagem
 
-<details>
-<summary><b>Limiares de similaridade (Levenshtein, 0.0–1.0)</b></summary>
+| Parâmetro | Padrão |
+|---|---|
+| `usar_blocagem_ano` | True |
+| `usar_blocagem_sexo` | True |
+| `usar_blocagem_municipio` | False — se ativado, exige o mesmo município (ou município ausente em um dos lados) |
 
-Controlam o rigor da comparação fuzzy de cada campo (`1.0` = igualdade exata; `0.0` = ignora o campo):
+### Refinamento
 
-```python
-threshold_nome: float = 0.50
-threshold_nome_mae: float = 0.0
-threshold_nome_pai: float = 0.0
-threshold_data_nascimento: float = 0.85
-threshold_cod_municipio: float = 0.0
-```
-</details>
+| Parâmetro | Padrão | Descrição |
+|---|---|---|
+| `threshold_nome_faixa_b_min` / `threshold_nome_faixa_c_min` | 0.85 / 0.95 | Limites das faixas A (< 85), B (85–95) e C (≥ 95) |
+| `threshold_primnome_faixa_a_tam3/5/8/max` | 75 / 70 / 67 / 65 | Limiar do primeiro nome na faixa A, por tamanho (≤ 3, ≤ 5, ≤ 8, > 8) |
+| `threshold_primnome_faixa_bc_tam3/5/8/max` | 65 / 60 / 57 / 60 | Idem, faixas B e C |
+| `threshold_nome_abreviacao` | 0.85 | Nome completo mínimo para aceitar primeiro nome abreviado |
+| `max_sobrenome_faltante_pessoa` / `max_sobrenome_trocado_pessoa` | 1 / 0 | Tolerância de sobrenomes da pessoa (faixa B) |
+| `max_sobrenome_faltante_pais` / `max_sobrenome_trocado_pais` | 2 / 1 | Tolerância de sobrenomes de mãe e pai |
+| `threshold_sobrenome_grudado_total` | 85 | Repescagem pelo nome completo sem espaços |
 
-<details>
-<summary><b>Faixas de score de nome (usadas no refinamento)</b></summary>
+### Leitura, nomes e datas
 
-```python
-threshold_nome_faixa_b_min: float = 0.85   # piso da faixa B
-threshold_nome_faixa_c_min: float = 0.95   # piso da faixa C
-threshold_nome_idade_mode_pais_ausentes: float = 0.85
-threshold_nome_abreviacao: float = 0.85
-```
-</details>
+| Parâmetro | Descrição |
+|---|---|
+| `encoding_forcado` | Força o encoding de uma base, ex.: `{'SINAN_TB_2003': 'cp850'}` (chave: nome do arquivo sem extensão; Excel: `<arquivo>_<aba>`) |
+| `pasta_temporaria_leitura` | Onde os DBC são descomprimidos (padrão: `_temp_leitura` dentro de `data_folder`) |
+| `aplicar_limpeza_nomes` | Liga a limpeza de nomes |
+| `tamanho_minimo_nome` | Nomes com até esse número de caracteres viram `NULL` (padrão 4) |
+| `termos_invalidos_exatos` / `termos_invalidos_regex` | Termos que invalidam um nome |
+| `minimo_preenchimento_dtnotific` | Preenchimento mínimo (0.95) para a coluna de notificação ser a principal |
+| `possible_names_*` | Nomes de colunas aceitos para cada variável — **acrescente aqui as variações das suas bases** |
 
-<details>
-<summary><b>Estratégia de blocking</b></summary>
+### Bases de referência na saída
 
-```python
-usar_blocagem_municipio: bool = False
-usar_blocagem_ano: bool = True
-usar_blocagem_sexo: bool = True
-salting_partitions: int = 16  # paraleliza o predict do Splink apesar da chave de baixa cardinalidade
-```
+| Parâmetro | Padrão | Efeito |
+|---|---|---|
+| `SIM_BASE_FINAL` | False | Com `False`, os registros do SIM **que não parearam** ficam fora de `final_todos` |
+| `CADUNIC_BASE_FINAL` | False | Com `False`, idem para o CadÚnico; com `True`, também ativa a passada do CadÚnico |
 
-Blocking reduz drasticamente o número de comparações (só compara registros dentro do mesmo bloco), mas pares que diferem no campo de blocking (ex: erro de digitação no ano) não serão comparados. Ativar blocking por município assume que indivíduos não migram entre municípios ao longo do tempo — avalie se isso é válido para seu caso de uso.
-</details>
-
-<details>
-<summary><b>Limiares de probabilidade do Splink</b></summary>
-
-```python
-threshold_match_probability_predict: float = 0.6     # Passada 1 (com data de nascimento)
-threshold_match_probability_cluster: float = 0.02
-threshold_match_probability_predict_idade: float = 0.01  # Passada 2 (idade, sem data)
-threshold_match_probability_cluster_idade: float = 0.07
-```
-</details>
-
-<details>
-<summary><b>Ativação de sistemas, SINASC, bases de referência e limpeza de nomes</b></summary>
-
-```python
-usar_splink: bool = True
-usar_decisao_refinada: bool = True   # aplica o pipeline de regras F1/F2/F3 por cima do Splink
-
-sinasc_mae: bool = True
-sinasc_filho: bool = False
-
-SIM_BASE_FINAL: bool = False
-CADUNIC_BASE_FINAL: bool = False
-
-aplicar_limpeza_nomes: bool = True
-tamanho_minimo_nome: int = 4
-termos_invalidos_exatos: List[str] = [...]   # placeholders (ex: "ignorado", "sem informacao")
-termos_invalidos_regex: List[str] = [...]    # padrões regex (ex: "hospital", "recem nascido")
-```
-</details>
-
-<details>
-<summary><b>Sobrenomes (usado no refinamento F3)</b></summary>
-
-```python
-max_sobrenome_faltante_pessoa: int = 1
-max_sobrenome_trocado_pessoa: int = 0
-max_sobrenome_faltante_pais: int = 2
-max_sobrenome_trocado_pais: int = 1
-threshold_sobrenome_grudado_total: int = 85
-```
-</details>
 
 ---
 
-## Detecção automática de colunas
+## Bases com tratamento especial
 
-Para cada base, o script tenta localizar automaticamente as colunas relevantes comparando (case-insensitive) contra listas de nomes possíveis definidas em `UserConfig` (`possible_names_nome`, `possible_names_nome_mae`, `possible_names_nome_pai`, `possible_names_cod_municipio`, `possible_names_data_nascimento`, `possible_names_sexo`, `possible_names_idade`, `possible_names_data_notificacao`). Já cobrem variações comuns do DATASUS/SINAN/SIM/SINASC/CadÚnico, mas **podem (e devem) ser estendidas** se seu conjunto de bases usar nomes de coluna diferentes.
+**SINASC** — escolha exatamente um modo (os dois `True` ou os dois `False` interrompem a execução):
 
-Regras de detecção:
-- `nome`: **obrigatório** — se não encontrado, o arquivo falha com erro explícito.
-- `data_nascimento` **ou** (`idade` + `data_notificacao`): pelo menos um dos dois conjuntos é obrigatório.
-- `nome_mae`, `nome_pai`, `cod_municipio`, `sexo`: opcionais — se ausentes, o script avisa e usa `NULL`.
+| Modo | `sinasc_mae` | `sinasc_filho` | Mapeamento |
+|---|---|---|---|
+| Mãe | True | False | `NOMEMAE` → nome, `DTNASCMAE` → data de nascimento, `CODMUNRES` → município, sexo = `F` |
+| Filho | False | True | `NOMEMAE` → nome, `DTNASC` → data de nascimento, `NOMEPAI` → campo de apoio (como “mãe”), `CODMUNRES` → município; pares SINASC × SINASC bloqueados |
 
----
+No SINASC, a `DTNASC` também é usada como data de evento.
 
-## Modos especiais
+**SIM** — cada registro é uma âncora de óbito (`DTOBITO`): dois SIM nunca ficam no mesmo indivíduo, e registros notificados depois do óbito são separados dele.
 
-### SINASC (mãe/filho)
-
-Quando um arquivo com `SINASC` no nome é detectado, o script exige que **exatamente um** dos flags `sinasc_mae`/`sinasc_filho` seja `True`:
-
-- **`sinasc_mae=True`** — deduplica **mães**: `NOMEMAE` → nome, `DTNASCMAE` → data de nascimento, `CODMUNRES` → município, sexo forçado para `F`.
-- **`sinasc_filho=True`** — deduplica **crianças**: `NOMEMAE` → nome do indivíduo (a criança é identificada pelo nome da mãe), `DTNASC` → data de nascimento, `NOMEPAI` → campo de suporte.
-
-### Bases de referência (SIM / CadÚnico)
-
-Arquivos cujo nome contém `SIM` ou `CADUNICO` são tratados como **bases de referência**: registros da mesma base de referência **nunca são comparados entre si**. Após a clusterização, uma etapa de **desambiguação** (`desambiguar_sim`) resolve clusters onde 2+ registros do SIM acabaram no mesmo `id_global` — um algoritmo de propagação de afinidade por nó reatribui os registros das demais bases ao SIM mais compatível, subdividindo o cluster quando necessário.
-
-`SIM_BASE_FINAL`/`CADUNIC_BASE_FINAL` controlam se registros **não pareados** dessas bases aparecem nas bases finais.
-
-### Modo "idade" (sem data de nascimento)
-
-Bases que só têm `idade` + `data_notificacao` passam por um fluxo especial: cada registro é **triplicado** em três candidatos de ano de nascimento (`ano_notificação − idade − 1`, `ano_notificação − idade`, `ano_notificação − idade + 1`), para tolerar o arredondamento da idade declarada. A "Passada 2" roda depois da Passada 1, comparando apenas pares em que pelo menos um lado é um registro só-idade, com limiares mais permissivos e sem comparação de data. Ao final, os pares duplicados pela triplicação são colapsados de volta, mantendo o melhor par (maior score de nome; em empate, o ano exato calculado da idade).
-
----
-
-## Sistema de refinamento por regras
-
-Além do Splink, o script aplica uma cascata de filtros determinísticos (ver diagrama em [Como funciona](#como-funciona)), desenvolvidos a partir de revisão manual de casos reais:
-
-- **F1 — Nome × Data × Pais:** aprova pares com base em combinações de score de nome, score de data de nascimento e presença/força do score de nome da mãe/pai. Rejeita automaticamente pares em que mãe **ou** pai caiu numa "zona cinzenta" (score entre 15 e 50) — nome parcialmente parecido, mas não o suficiente para confirmar nem descartar.
-- **F2 — Primeiro nome:** usa uma tabela de limiares de Levenshtein **dinâmicos por tamanho do primeiro nome** (mais rígidos para nomes curtos), estratificados em faixas A (score de nome completo 50–85), B (85–95) e C (≥95). Contempla abreviações (ex.: "M." para "Maria") apenas nas faixas B/C.
-- **F3 — Sobrenomes:** calcula a sobreposição de sobrenomes entre os dois lados (matching guloso por Levenshtein + heurísticas de abreviação/iniciais/preposições `DE/DA/DO/DOS/DAS`), rejeitando pares com sobrenomes "faltantes" ou "trocados" acima dos limites configurados. Uma regra de "repescagem" junta o nome completo sem espaços e recalcula Levenshtein — resgatando sobrenome grudado por erro de digitação.
-
-Há um fluxo equivalente (F1-ID/F2-ID/F3-ID) para os pares do "modo idade", com regras ligeiramente mais permissivas (sem data de nascimento para desempatar). Cada par rejeitado recebe um `decision_reason` textual, útil para auditoria.
-
----
-
-## Clusterização e IDs globais
-
-Após todos os blocos serem processados, `consolidate_results`:
-
-1. Aplica **Union-Find** (disjoint-set com path compression e union by rank) sobre todos os pares aprovados — formando clusters transitivos.
-2. Gera um `id_global` sequencial (`cluster_0001`, `cluster_0002`, …) para cada cluster.
-3. Resolve a desambiguação de múltiplos registros do SIM por cluster.
-4. Atribui `id_global` próprio (singleton) a registros sem nenhum par aprovado.
+**CadÚnico** — com `CADUNIC_BASE_FINAL = True`, linhas sem CPF válido que não parearam com outra base nas passadas 1 e 2 procuram par dentro do próprio CadÚnico.
 
 ---
 
 ## Arquivos de saída
 
-Todos em `DEDUP_RESULTS/`:
+Em `results_folder`:
 
 | Arquivo | Conteúdo |
 |---|---|
-| `base_padronizada_pre_dedup.parquet` | Dados padronizados antes da deduplicação |
-| `pares_auditoria.parquet` | **Todos** os pares avaliados, com scores por campo, decisão do Splink, decisão refinada, decisão final e o motivo (`decision_reason`) — arquivo principal para auditoria manual |
-| `pares_c_match.parquet` | Apenas registros pareados, com `id_global` |
-| `pares_todos.parquet` | Índice enxuto (id + `id_global` + flags) cobrindo todos os registros |
-| `final_matches[_NN].parquet` | Dados originais completos de todos os registros que pareraram, com `id_global` e flags |
-| `final_todos[_NN].parquet` | Dados originais completos de **todos** os registros, com `id_global` e flags |
+| `base_padronizada_pre_dedup.parquet` | Base padronizada (cache das Parts 1 e 2) |
+| `pares_auditoria.parquet` | Todos os pares que saíram do Splink e passaram no corte de nome: nomes padronizados, scores, `match_probability`, `decisao_refinada`, `decisao_final`, `decision_reason`, contagens de sobrenomes, `id_global_l/_r` e colunas da desambiguação |
+| `pares_c_match.parquet` | Um registro original por linha, só dos pareados: `unique_id`, `id_global`, `fonte`, `SUB_PAR_SIM`, `motivo_divisao`, `cpf_match`, `warning_cpf` |
+| `pares_todos.parquet` | Todos os registros das bases originais (após o filtro de `SIM_BASE_FINAL`/`CADUNIC_BASE_FINAL`): `unique_id`, `id_global`, `fonte`, `have_match`, `pareado`, `pareado_sim`, `SUB_PAR_SIM`, `motivo_divisao`, `cpf_match`, `warning_cpf` |
+| `final_matches.parquet` (ou `final_matches_01.parquet`, …) | Dados **originais** dos registros pareados + colunas de controle |
+| `final_todos.parquet` (ou `final_todos_01.parquet`, …) | Dados **originais** de todos os registros + colunas de controle |
+| `resumo_geral_pareamento.csv` / `.html` | Resumo por par de fontes (A × B): total de registros, registros deduplicados, pares, pares verdadeiros (`decisao_final` = 1) e percentuais |
+| `linhas_rejeitadas/<base>_linhas_rejeitadas.txt` / `<base>_linhas_recuperadas.txt` | Linhas de CSV/TXT separadas ou recuperadas na leitura (quando houver) |
 
-> Arquivos grandes são exportados em **chunks numerados** (`_01`, `_02`, …) quando o volume estimado excede o limite de memória disponível.
+As bases finais são divididas em vários arquivos quando o tamanho estimado passa de 75% da RAM livre. Em `complete_files_folder` fica cada base original convertida para Parquet, com `unique_id`.
 
-Colunas de flag: `have_match` (fez parte de algum cluster com 2+ registros), `pareado` (idem, em `resultado_final`), `pareado_sim` (cluster contém ao menos um registro do SIM), `SUB_PAR_SIM` (registro afetado pela desambiguação SIM).
-
----
-
-## Retomada e auditoria manual
-
-O pipeline foi construído para **suportar interrupções** em qualquer etapa:
-
-- **Parte 1:** bases cujo `.parquet` já existe em `COMPLETE_WITH_ID/` são puladas.
-- **Parte 2:** bases já inseridas em `master_dedup` são puladas.
-- **Parte 3:** anos já presentes em `pares_auditoria_acumulado` são removidos dos grupos pendentes (Passada 1 e Passada 2 rastreadas separadamente).
-- Se todas as etapas já estiverem concluídas mas os arquivos de consolidação não existirem, o script pula direto para gerar as bases finais.
-
-**Auditoria manual:** como `pares_auditoria.parquet` contém a coluna `decisao_final` para **cada par avaliado**, é possível **editar manualmente** esse arquivo (ex.: corrigir decisões após revisão humana de casos de fronteira) e rodar o script novamente. Se o script encontrar `pares_auditoria.parquet` mas **não** encontrar as bases finais completas, ele entende que houve edição pendente: sincroniza as decisões editadas, remove os arquivos de consolidação antigos e **refaz apenas a consolidação (Union-Find) e a geração das bases finais** — sem rodar o Splink novamente.
+Colunas de controle principais:
+- `id_global`: identificador do indivíduo;
+- `have_match`: registro pertence a um cluster com mais de um registro;
+- `pareado`: registro ligado a outro (no CadÚnico, só conta ligação com outra base);
+- `pareado_sim`: o indivíduo tem registro no SIM;
+- `SUB_PAR_SIM` / `motivo_divisao`: resultado da desambiguação;
+- `warning_cpf`: conflito dentro do bloco de um CPF.
 
 ---
 
-## Performance e memória
+## Retomada, cache e auditoria manual
 
-- **DuckDB** configurado para usar até 75% da RAM disponível, com *spillover* automático para disco (`./temp_duckdb`) e paralelismo de `cpu_count() - 2` threads.
-- Antes da deduplicação, o script **estima o número de pares por ano de nascimento** (considerando o blocking por sexo) e **agrupa anos em lotes** que cabem no limite de memória, liberando memória (`gc.collect()`) entre lotes.
-- Um sistema de monitoramento (`monitor()`) registra, a cada etapa de cada bloco, uso de RAM, número de registros/pares e tempo decorrido.
+- **Cache da padronização:** se `base_padronizada_pre_dedup.parquet` existir, as Parts 1 e 2 são puladas. Apague-o para reprocessar do zero.
+- **Retomada:** bases já lidas e já padronizadas, anos já processados nas passadas 1 e 2 e anos da passada do CadÚnico ficam registrados no banco DuckDB (`database_file`). Uma execução interrompida continua de onde parou, usando o mesmo banco.
+- **Complemento de datas:** se uma base padronizada antiga não tiver `dtnotific_std`/`dtobito_std`, o script as acrescenta a partir de `complete_files_folder`, sem refazer o Splink.
+- **Auditoria manual:** edite `decisao_final` em `pares_auditoria.parquet` e apague `pares_c_match.parquet`, `pares_todos.parquet` e os `final_*.parquet`. Na próxima execução, o script sincroniza as decisões editadas e refaz só a consolidação, as bases finais e o relatório.
+
+## Log e monitoramento
+
+Cada execução grava a saída completa (stdout e stderr) em `log_deduplicacao_AAAAMMDD_HHMMSS.txt`, no diretório de execução. Na Part 3, linhas `[MONITOR]` registram, por grupo de anos, registros, pares gerados e aprovados, uso de RAM e tempo por etapa, com um resumo ao final de cada grupo.
 
 ---
 
-## Logs
+## Proteção de dados (LGPD)
 
-Toda execução gera automaticamente um arquivo `log_deduplicacao_YYYYMMDD_HHMMSS.txt`, contendo cópia completa de tudo impresso no console, via a classe `Logger` — permite auditar/depurar execuções longas mesmo após fechar o terminal.
+Este repositório contém **apenas código**. As bases processadas contêm dados pessoais e sensíveis de saúde e **não devem ser versionadas** — o `.gitignore` do repositório exclui Parquet, DuckDB, DBC, DBF, CSV, Excel, logs e as pastas temporárias. Antes de publicar, confira também se os caminhos em `UserConfig` não expõem informações internas.
